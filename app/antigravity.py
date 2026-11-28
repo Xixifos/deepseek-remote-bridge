@@ -2,6 +2,7 @@
 import json
 import hashlib
 from contextlib import contextmanager
+from dataclasses import dataclass
 import os
 import re
 from pathlib import Path
@@ -15,9 +16,18 @@ import uuid
 from .thread_library import ThreadLibrary
 from .attachments import AttachmentStore
 from . import antigravity_desktop as desktop_delivery
+from .antigravity_acp import AcpError, AcpTurn
 
 _lock = threading.Lock()
-_workers = set()
+@dataclass
+class RunningTurn:
+    number: int
+    process: subprocess.Popen | None = None
+    cancelled: bool = False
+
+
+_workers = {}
+_running_acp = {}
 _models_lock = threading.Lock()
 _models_cache = []
 
@@ -47,7 +57,7 @@ def _cli():
     return exe
 
 
-def _run(arguments, cwd, timeout):
+def _run(arguments, cwd, timeout, worker=None):
     # agy starts console children. They can share this hidden console.
     startupinfo = None
     creationflags = 0
@@ -56,10 +66,24 @@ def _run(arguments, cwd, timeout):
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startupinfo.wShowWindow = subprocess.SW_HIDE
         creationflags = subprocess.CREATE_NEW_CONSOLE
-    return subprocess.run([_cli(), *arguments], cwd=cwd, capture_output=True,
-                          encoding="utf-8", errors="replace", timeout=timeout,
-                          stdin=subprocess.DEVNULL, startupinfo=startupinfo,
-                          creationflags=creationflags)
+    command = [_cli(), *arguments]
+    options = dict(cwd=cwd, encoding="utf-8", errors="replace",
+                   stdin=subprocess.DEVNULL, startupinfo=startupinfo, creationflags=creationflags)
+    if worker is None:
+        return subprocess.run(command, capture_output=True, timeout=timeout, **options)
+    with _lock:
+        if worker.cancelled:
+            return None
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+        worker.process = process
+    with process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 @contextmanager
@@ -295,7 +319,35 @@ def handle(handler, method, action, query=None):
                         row["status"] = "unknown"
                 native = db.execute("SELECT native FROM sessions WHERE id=?", (sid,)).fetchone()
                 model = desktop_delivery.last_reply_model(_DESKTOP_INDEX.parent.with_name("antigravity-cli"), native[0] if native else None)
-                return handler._json({"turns":rows,"more":remaining > 0,"remaining":remaining,"supportsAll":True,"lastReplyModel":model})
+                worker = _workers.get(sid)
+                active = _running_acp.get(sid)
+                stopping = bool(worker and worker.cancelled)
+                steer_turn = active[0] if active and not stopping and active[1].can_steer() else None
+                if active and rows and rows[-1]["id"] == active[0]:
+                    rows[-1]["progress"] = active[1].progress()
+                return handler._json({"turns":rows,"more":remaining > 0,"remaining":remaining,
+                                      "supportsAll":True,"lastReplyModel":model,"steerTurn":steer_turn,
+                                      "stopTurn":worker.number if worker else None,"stopping":stopping})
+        if method == "POST" and action == "stop":
+            data = handler._read_json()
+            sid, number = data.get("id"), data.get("turn")
+            if not isinstance(sid, str) or type(number) is not int:
+                raise ValueError("停止请求无效")
+            with _lock:
+                worker = _workers.get(sid)
+                if not worker or worker.number != number:
+                    return handler._error(409, "这轮已结束，请刷新查看结果")
+                if not worker.cancelled:
+                    process = worker.process
+                    if process is not None:
+                        if process.poll() is not None:
+                            return handler._error(409, "这轮已退出，请刷新查看结果")
+                        try:
+                            process.terminate()
+                        except ProcessLookupError:
+                            return handler._error(409, "这轮已退出，请刷新查看结果")
+                    worker.cancelled = True
+            return handler._json({"stopping": True})
         if method == "POST" and action == "library":
             data = handler._read_json()
             sid = data.get("threadId")
@@ -334,6 +386,28 @@ def handle(handler, method, action, query=None):
         if mode not in ("default", "plan", "accept-edits") or (model and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}", model)):
             raise ValueError("模型或执行模式无效")
         sid = data.get("id") or str(uuid.uuid4())
+        steer_turn = data.get("steerTurn")
+        if steer_turn is not None:
+            request_id = data.get("requestId")
+            if type(steer_turn) is not int or not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id):
+                raise ValueError("补充请求无效")
+            with _lock, _connect(cfg) as db:
+                active = _running_acp.get(sid)
+                if not active or active[0] != steer_turn or (_workers.get(sid) and _workers[sid].cancelled):
+                    return handler._error(409, "当前轮已结束，未发送补充")
+                _, acp, sent = active
+                if request_id in sent:
+                    return handler._json({"id": sid, "steered": True})
+                if not acp.can_steer():
+                    return handler._error(409, "当前轮已结束，未发送补充")
+                if len(sent) >= 20:
+                    return handler._error(409, "本轮补充已达上限")
+                prompt = _attachment_prompt(cfg, data, prompt)
+                acp.steer(prompt)
+                sent.add(request_id)
+                db.execute("UPDATE turns SET prompt=prompt || ? WHERE n=? AND session=?",
+                           ("\n\n补充指令：\n" + prompt, steer_turn, sid))
+            return handler._json({"id": sid, "steered": True})
         if sid.startswith(_DESKTOP_PREFIX):
             native = sid[len(_DESKTOP_PREFIX):]
             if not _DESKTOP_INDEX.is_file():
@@ -362,7 +436,9 @@ def handle(handler, method, action, query=None):
                 return handler._error(409, "当前对话正在运行")
             row = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
             if data.get("id") and (not row or not row["native"]):
-                raise ValueError("无法续聊，请重新创建会话")
+                last_turn = db.execute("SELECT status FROM turns WHERE session=? ORDER BY n DESC LIMIT 1", (sid,)).fetchone()
+                if not row or not last_turn or last_turn["status"] != "cancelled":
+                    raise ValueError("无法续聊，请重新创建会话")
             cwd = _working_directory(cfg, row, data)
             prompt = _attachment_prompt(cfg, data, prompt)
             if not row:
@@ -372,7 +448,7 @@ def handle(handler, method, action, query=None):
             db.execute("INSERT OR REPLACE INTO cli_permissions(session,permission) VALUES(?,?)", (sid, permission))
             n=db.execute("INSERT INTO turns(session,prompt,reply,status) VALUES(?,?,?,?)",(sid,prompt,"","running")).lastrowid
             db.commit()
-            _workers.add(sid)
+            _workers[sid] = RunningTurn(n)
         threading.Thread(target=_work,args=(cfg,sid,n,cwd,row["native"] if row else None,prompt,model,mode,effort,permission),daemon=True).start()
         handler._json({"id":sid})
     except sqlite3.Error:
@@ -383,7 +459,41 @@ def handle(handler, method, action, query=None):
 
 def _work(cfg,sid,n,cwd,native,prompt,model,mode,effort,permission):
     reply, status = "CLI 未能完成本轮，请检查本机登录状态。", "failed"
+    acp_started = False
+    worker = _workers[sid]
+    acp = None
     try:
+        try:
+            with _lock:
+                if worker.cancelled:
+                    return
+                acp = AcpTurn(_cli(), cwd, permission == "full")
+                worker.process = acp.process
+            with acp:
+                session = acp.configure(cwd, native, model, mode, effort)
+                native = session
+                with _lock, _connect(cfg) as db:
+                    if worker.cancelled:
+                        return
+                    db.execute("UPDATE sessions SET native=? WHERE id=?", (session, sid))
+                    acp_started = True
+                    acp.start(prompt)
+                    _running_acp[sid] = (n, acp, set())
+                reply, reason = acp.finish()
+                status = {"end_turn": "completed", "cancelled": "cancelled", "refusal": "failed",
+                          "max_tokens": "interrupted", "max_turn_requests": "interrupted"}.get(reason, "unknown")
+                return
+        except (OSError, ValueError, TimeoutError, subprocess.TimeoutExpired):
+            with _lock:
+                worker.process = None
+                if worker.cancelled:
+                    return
+            if acp_started:
+                reply = "ACP 执行结果未确认，请检查对话后再发送。"
+                status = "unknown"
+                return
+            # Older CLI builds and sessions which cannot resume through ACP still
+            # use the established one-shot path. Never replay a submitted prompt.
         args = ["--output-format","json"]
         if permission == "full":
             args.append("--dangerously-skip-permissions")
@@ -395,7 +505,9 @@ def _work(cfg,sid,n,cwd,native,prompt,model,mode,effort,permission):
             args.extend(["--mode", mode])
         if native:
             args.extend(["--conversation",native])
-        result = _run([*args,"--print="+prompt],cwd,21600)
+        result = _run([*args,"--print="+prompt],cwd,21600,worker)
+        if result is None:
+            return
         data=json.loads(result.stdout)
         native=data.get("conversation_id") or native
         reply=data.get("response") or data.get("error") or reply
@@ -408,6 +520,10 @@ def _work(cfg,sid,n,cwd,native,prompt,model,mode,effort,permission):
         pass
     finally:
         with _lock, _connect(cfg) as db:
+            if worker.cancelled and status != "completed":
+                status = "cancelled"
+                reply = "".join(acp.chunks) if acp_started else ""
             db.execute("UPDATE sessions SET native=? WHERE id=?",(native,sid))
             db.execute("UPDATE turns SET reply=?,status=? WHERE n=?",(reply,status,n))
-            _workers.discard(sid)
+            _running_acp.pop(sid, None)
+            _workers.pop(sid, None)

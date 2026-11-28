@@ -53,12 +53,24 @@ body.mobile-ui .head-actions .mode,body.mobile-ui .head-actions .readonly{displa
 
 #composer,body.mobile-ui #composer{flex-wrap:wrap}
 #composer #prompt{flex:1;min-width:0}
-.ag-composer-actions{display:flex;align-items:center;gap:8px}
-#attach{background:var(--panel);color:var(--muted);border:1px solid var(--line);white-space:nowrap}
+.ag-composer-actions{display:flex;align-items:center;gap:6px;flex:0 0 auto}
+.ag-composer-actions button{padding:0 12px;white-space:nowrap}
+#stop{background:var(--ag-input);color:var(--text);border:1px solid var(--line)}
+#stop[hidden]{display:none}
+#attach{background:var(--panel);color:var(--muted);border:1px solid var(--line);padding:0;font-size:22px}
 #files[hidden],.ag-file-list[hidden]{display:none}
 .ag-file-list{flex-basis:100%;display:flex;gap:8px;flex-wrap:wrap}
 .ag-file{display:flex;align-items:center;gap:8px;max-width:100%;padding:6px 8px;border:1px solid var(--line);background:var(--panel);border-radius:10px}
 .ag-file img{width:44px;height:38px;object-fit:cover;border-radius:5px}
 .ag-file span{font-size:12px;overflow-wrap:anywhere;min-width:0}
 .ag-file button{padding:3px 8px;flex-shrink:0}
-@media(max-width:600px){.ag-composer-actions{width:100%;justify-content:space-between}.ag-file-list{max-height:150px;overflow:auto}}
+@media(max-width:600px){.ag-file-list{max-height:150px;overflow:auto}}
+
+.ag-turn-progress{display:grid;gap:6px;margin-bottom:8px}
+.ag-foldout{border:1px solid var(--line);border-radius:10px;background:var(--ag-bar);color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.ag-foldout summary{padding:8px 12px;color:var(--text);cursor:pointer}
+.ag-foldout[open] summary{border-bottom:1px solid var(--line)}
+.ag-foldout .ag-thought{padding:8px 12px;white-space:pre-wrap;max-height:12em;overflow:auto}
+.ag-foldout ul{margin:8px 12px;padding-inline-start:18px}
+.markdown-body .ag-foldout{margin:8px 0}
+.markdown-body .ag-foldout pre{margin:0;border:0;border-radius:0 0 10px 10px}

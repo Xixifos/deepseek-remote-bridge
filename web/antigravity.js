@@ -81,7 +81,7 @@ function paintSessions(){
 function openThread(id){
   if(selected!==id){el('prompt').value='';attachments.clear();}
   window.voiceUI.clear(id);
-  selected=id;visibleTurns=historyPageSize;paging=false;lastHistory='';el('history').replaceChildren();el('notice').textContent='';
+  selected=id;liveSteerTurn=null;setStopTurn();visibleTurns=historyPageSize;paging=false;lastHistory='';el('history').replaceChildren();el('notice').textContent='';
   el('runtime-mode').textContent='模式：网页';el('runtime-mode').className='mode local';el('input-state').textContent='检测中';el('send').disabled=true;el('attach').disabled=true;document.body.classList.remove('sidebar-open');paintSessions();
   const row=catalog.find(item=>item.id===id);
   lastReplyModel='';el('reply-model').hidden=true;
@@ -91,7 +91,50 @@ function openThread(id){
   if(row||!id){el('model').value=row?.model||'';el('mode').value=row?.mode||'default';el('permission').value=row?.permission||'default';}
   syncChips();refresh().catch(report);
 }
+let liveSteerTurn=null;
+let lastSteerRequest=null;
+let stopTurn=null, stopPending=false;
+function setStopTurn(turn=null, stopping=false){
+  stopTurn=Number.isInteger(turn)?turn:null;
+  const button=el('stop');
+  button.hidden=stopTurn===null;
+  button.disabled=stopping||stopPending;
+  button.textContent=stopping?'停止中…':'停止';
+}
 function report(e){el('notice').textContent=e.message;}
+function foldout(key,title,content,openStates,defaultOpen=false){
+  const details=node('details','');
+  details.className='ag-foldout';
+  details.dataset.foldKey=key;
+  details.open=openStates.get(key)??defaultOpen;
+  details.append(node('summary',title),content);
+  return details;
+}
+function renderProgress(progress,turnKey,openStates){
+  const section=node('section','');section.className='ag-turn-progress';
+  if(progress.thought){
+    const thought=node('div',progress.thought);thought.className='ag-thought';
+    section.append(foldout(turnKey+'-thought','推理反馈',thought,openStates));
+  }
+  const statuses={pending:'待执行',in_progress:'进行中',completed:'已完成',failed:'失败',cancelled:'已取消'};
+  for(const [key,label,items] of [['plan','执行计划',progress.plan],['tools','工具动态',progress.tools]]){
+    if(!items?.length)continue;
+    const list=node('ul','');
+    for(const item of items)list.append(node('li',item.title+' · '+(statuses[item.status]||'执行中')));
+    const done=items.filter(item=>item.status==='completed').length;
+    const summary=label+' · '+done+'/'+items.length+' 完成';
+    section.append(foldout(turnKey+'-'+key,summary,list,openStates,key==='plan'&&done<items.length));
+  }
+  return section;
+}
+function foldCodeBlocks(markdown,turnKey,openStates){
+  markdown.querySelectorAll('pre > code').forEach((code,index)=>{
+    const language=[...code.classList].find(name=>name.startsWith('language-'))?.slice(9);
+    const block=code.parentElement;
+    const details=foldout(turnKey+'-code-'+index,language?'代码 · '+language:'代码',block.cloneNode(true),openStates);
+    block.replaceWith(details);
+  });
+}
 async function refresh(showOlder=false){
   const id=selected;if(!id||(paging&&!showOlder))return;
   const request=++historyRequest;
@@ -99,32 +142,48 @@ async function refresh(showOlder=false){
   try{history=await api('history/'+encodeURIComponent(id)+'?limit='+visibleTurns);}
   catch(error){
     if(id===selected&&request===historyRequest&&showOlder)throw error;
-    if(id===selected&&request===historyRequest){el('send').disabled=true;el('input-state').textContent='状态未知';throw error;}
+    if(id===selected&&request===historyRequest){liveSteerTurn=null;setStopTurn();el('send').disabled=true;el('input-state').textContent='状态未知';throw error;}
     return;
   }
   const {turns,more,remaining,readOnly,supportsAll}=history;
   if(id!==selected||request!==historyRequest)return;
   lastReplyModel=history.lastReplyModel||'';
   syncChips();
-  el('send').disabled=Boolean(readOnly)||busy||history.desktopBusy||turns.at(-1)?.status==='running';
+  const running=Boolean(history.desktopBusy||turns.at(-1)?.status==='running');
+  liveSteerTurn=running&&Number.isInteger(history.steerTurn)?history.steerTurn:null;
+  setStopTurn(history.stopTurn,history.stopping);
+  el('send').disabled=Boolean(readOnly)||busy||(running&&liveSteerTurn===null);
   el('attach').disabled=!attachmentsSupported||el('send').disabled;
   el('attach').title=attachmentsSupported?'上传文件或粘贴截图':'附件功能等待桥服务更新';
   const turn=turns.at(-1);
   const conflict=turn?.status==='failed' && /(?:session|conversation).{0,80}(?:already (?:owned|locked)|owned by another|active writer)|会话.{0,20}(?:被占用|正在被其他进程使用)/i.test(turn.reply||'');
   el('runtime-mode').textContent=conflict?'模式：网页 · 上次会话占用':'模式：网页';
   el('runtime-mode').className='mode '+(conflict?'desktop':'local');
-  el('input-state').textContent=readOnly?'桌面会话 · 只读':busy?'提交中':history.desktopBusy||turn?.status==='running'?'处理中':conflict?'可重试':'可输入';
+  el('input-state').textContent=readOnly?'桌面会话 · 只读':busy?'提交中':history.stopping?'停止中':history.desktopBusy||turn?.status==='running'?'处理中':conflict?'可重试':'可输入';
   const signature=JSON.stringify([turns,more,remaining,readOnly,supportsAll,history.desktopBusy]);if(signature===lastHistory)return;lastHistory=signature;
   const h=el('history'), bottom=h.scrollHeight-h.clientHeight-h.scrollTop<80;
+  const openStates=new Map(Array.from(h.querySelectorAll('details[data-fold-key]'),
+    details=>[details.dataset.foldKey,details.open]));
   const labels={running:'正在处理…',completed:'已完成',failed:'执行失败',unknown:'任务状态待核实',cancelled:'已取消',interrupted:'已中断',waiting:'等待输入'};
   h.replaceChildren(...turns.map((t,index)=>{
     const turn=node('article','');turn.className='turn';
-    for(const [role,text] of [['user',t.prompt],['assistant',t.reply||labels[t.status]||t.status]]){
+    const turnKey=String(t.id??index);
+    for(const [role,text] of [['user',t.prompt],['assistant',t.reply||t.progress?.reply||labels[t.status]||t.status]]){
       const block=node('div','');block.className=role;
       const label=node('div',role==='user'?'你':'Antigravity');label.className='label';
       const bubble=node('div',text);bubble.className='bubble';
-      if(role==='assistant'){const md=node('div','');md.className='markdown-body';md.innerHTML=window.renderMarkdown(text);bubble.replaceChildren(md);}
-      block.append(label,bubble);
+      if(role==='assistant'){
+        const md=node('div','');md.className='markdown-body';
+        md.innerHTML=window.renderMarkdown(text);
+        foldCodeBlocks(md,turnKey,openStates);
+        bubble.replaceChildren(md);
+      }
+      block.append(label);
+      if(role==='assistant' && t.progress){
+        const progress=renderProgress(t.progress,turnKey,openStates);
+        if(progress.childElementCount)block.append(progress);
+      }
+      block.append(bubble);
       if(role==='assistant' && t.reply){
         const voice=window.voiceUI.record({id:id+'-'+(t.id??index),status:t.status},null,t.reply,'final');
         if(voice){const actions=node('div','');actions.className='voice-actions';actions.innerHTML=voice;block.append(actions);}
@@ -218,6 +277,7 @@ async function send(event){
   event.preventDefault();if(busy)return;
   const creating=event.currentTarget.id==='new-form';
   const id=creating?'':selected;if(!creating&&(!id||el('send').disabled))return;
+  const steerTurn=creating?null:liveSteerTurn;
   const field=el(creating?'new-thread-text':'prompt'),prompt=field.value.trim();
   const chosen=creating?[]:attachments.files();if(!prompt&&!chosen.length)return;
   const form=event.currentTarget, controls=[...form.elements].map(c=>[c,c.disabled]);
@@ -236,8 +296,18 @@ async function send(event){
       }
       payload.requestId=lastDesktopRequest.key;
     }
+    if(steerTurn!==null){
+      const previous=lastSteerRequest;
+      if(previous?.id!==id||previous.turn!==steerTurn||previous.draft!==draft){
+        lastSteerRequest={id,turn:steerTurn,draft,
+          key:Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('')};
+      }
+      payload.steerTurn=steerTurn;
+      payload.requestId=lastSteerRequest.key;
+    }
     const d=await api('send',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     accepted=true;if(id.startsWith('desktop:'))lastDesktopRequest=null;field.value='';if(!creating&&selected===id)attachments.clear();
+    if(d.steered){lastSteerRequest=null;return;}
     if(creating){dialog.close();el('new-thread-title').value='';el('new-project-name').value='';}
     await sessions();if(creating||selected===id)openThread(d.id);
   }catch(e){
@@ -248,6 +318,19 @@ async function send(event){
     if(accepted)el('send').disabled=true;if(!selected)el('input-state').textContent='待选会话';refresh().then(()=>{if(failure&&!creating)report(failure);}).catch(report);}
 }
 el('composer').onsubmit=el('new-form').onsubmit=send;
+el('stop').onclick=async()=>{
+  const id=selected, turn=stopTurn;
+  if(!id||turn===null||stopPending||!window.confirm('停止当前这轮执行？已完成的文件修改会保留。'))return;
+  stopPending=true;el('stop').disabled=true;
+  try{
+    await api('stop',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,turn})});
+    if(selected===id){
+      liveSteerTurn=null;el('send').disabled=true;el('attach').disabled=true;
+      setStopTurn(turn,true);el('input-state').textContent='停止中';
+    }
+  }catch(error){if(selected===id)report(error);}
+  finally{stopPending=false;refresh().catch(report);}
+};
 el('prompt').onkeydown=e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&!el('send').disabled){e.preventDefault();el('composer').requestSubmit();}};
 let loadingQuota=false, quotaUpdated=0;
 async function loadQuota(){

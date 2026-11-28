@@ -7,10 +7,11 @@ import uuid
 from datetime import datetime, timezone
 import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app import antigravity as ag
 
@@ -32,6 +33,111 @@ class Handler:
 
 
 class AntigravityTests(unittest.TestCase):
+    def test_steer_is_bound_to_the_active_turn_and_retries_only_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            h = Handler(Path(tmp))
+            sid = str(uuid.uuid4())
+            acp = Mock()
+            acp.can_steer.return_value = True
+            with ag._connect(h.config) as db:
+                turn = db.execute("INSERT INTO turns(session,prompt,reply,status) VALUES(?,?,?,?)",
+                                  (sid, "first", "", "running")).lastrowid
+            h.data = {"id": sid, "prompt": "new requirement", "steerTurn": turn + 1, "requestId": "a" * 32}
+            with patch.dict(ag._running_acp, {sid: (turn, acp, set())}):
+                ag.handle(h, "POST", "send")
+                self.assertEqual(h.result[0], 409)
+                acp.steer.assert_not_called()
+                h.data["steerTurn"] = turn
+                for _ in range(2):
+                    ag.handle(h, "POST", "send")
+                    self.assertEqual(h.result, {"id": sid, "steered": True})
+                acp.steer.assert_called_once_with("new requirement")
+                with ag._connect(h.config) as db:
+                    stored = db.execute("SELECT prompt FROM turns WHERE n=?", (turn,)).fetchone()[0]
+                    self.assertEqual(stored.count("new requirement"), 1)
+
+    def test_acp_shows_bounded_live_feedback_for_the_current_session(self):
+        acp = ag.AcpTurn.__new__(ag.AcpTurn)
+        acp.lock = threading.RLock()
+        acp.session, acp.accepting = "native", True
+        acp.chunks, acp.thought, acp.tools, acp.plan = [], "", {}, []
+
+        def update(kind, session="native", **fields):
+            acp._update({"sessionId": session, "update": {"sessionUpdate": kind, **fields}})
+
+        update("agent_message_chunk", session="other", content={"type": "text", "text": "other session"})
+        update("agent_thought_chunk", content={"type": "text", "text": "checking"})
+        update("agent_message_chunk", content={"type": "text", "text": "a" * 12000})
+        update("agent_message_chunk", content={"type": "text", "text": "latest"})
+        update("plan", entries=[{"content": "verify", "status": "pending"}])
+        update("tool_call", toolCallId="read", title="Read file", status="in_progress")
+        update("tool_call_update", toolCallId="read", status="completed", rawOutput="private payload")
+
+        snapshot = acp.progress()
+        self.assertEqual(snapshot["reply"], "a" * 11994 + "latest")
+        self.assertEqual("".join(acp.chunks), "a" * 12000 + "latest")
+        self.assertEqual(snapshot["thought"], "checking")
+        self.assertEqual(snapshot["tools"], [{"title": "Read file", "status": "completed"}])
+        self.assertEqual(snapshot["plan"], [{"title": "verify", "status": "pending"}])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            h = Handler(Path(tmp))
+            sid = str(uuid.uuid4())
+            with ag._connect(h.config) as db:
+                number = db.execute(
+                    "INSERT INTO turns(session,prompt,reply,status) VALUES(?,?,?,?)",
+                    (sid, "prompt", "", "running"),
+                ).lastrowid
+            with patch.dict(ag._workers, {sid: ag.RunningTurn(number)}), patch.dict(
+                ag._running_acp, {sid: (number, acp, set())}
+            ), patch.object(acp, "can_steer", return_value=True):
+                ag.handle(h, "GET", "history/" + sid)
+                self.assertEqual(h.result["turns"][0]["progress"], snapshot)
+
+    def test_stop_only_terminates_the_confirmed_turn_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            h = Handler(Path(tmp))
+            sid, other_sid = str(uuid.uuid4()), str(uuid.uuid4())
+            process, other_process = Mock(), Mock()
+            process.poll.return_value = None
+            worker = ag.RunningTurn(2, process)
+            with patch.dict(ag._workers, {sid: worker, other_sid: ag.RunningTurn(3, other_process)}):
+                h.data = {"id": sid, "turn": 1}
+                ag.handle(h, "POST", "stop")
+                self.assertEqual(h.result[0], 409)
+                process.terminate.assert_not_called()
+                h.data["turn"] = 2
+                for _ in range(2):
+                    ag.handle(h, "POST", "stop")
+                    self.assertEqual(h.result, {"stopping": True})
+                self.assertTrue(worker.cancelled)
+                process.terminate.assert_called_once()
+                other_process.terminate.assert_not_called()
+
+    def test_stopping_before_start_leaves_turn_cancelled_without_running_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            h = Handler(Path(tmp).resolve())
+            h.data = {"standalone": True, "prompt": "first"}
+            with patch.object(ag, "_cli", return_value="agy"), patch.object(ag.threading, "Thread") as worker:
+                ag.handle(h, "POST", "send")
+                sid = h.result["id"]
+                args = worker.call_args.kwargs["args"]
+                ag.handle(h, "GET", "history/" + sid)
+                h.data = {"id": sid, "turn": h.result["stopTurn"]}
+                ag.handle(h, "POST", "stop")
+                self.assertEqual(h.result, {"stopping": True})
+                with patch.object(ag, "AcpTurn") as acp, patch.object(ag, "_run") as run:
+                    ag._work(*args)
+                    acp.assert_not_called()
+                    run.assert_not_called()
+                ag.handle(h, "GET", "history/" + sid)
+                self.assertIsNone(h.result["stopTurn"])
+                self.assertEqual(h.result["turns"][0]["status"], "cancelled")
+                h.data = {"id": sid, "prompt": "retry"}
+                ag.handle(h, "POST", "send")
+                self.assertEqual(h.result, {"id": sid})
+                ag._workers.pop(sid)
+
     def test_uploads_persist_images_and_documents_and_retry_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
             h = Handler(Path(tmp).resolve())
@@ -60,7 +166,7 @@ class AntigravityTests(unittest.TestCase):
                 args = worker.call_args.kwargs['args']
                 self.assertIn('01-shot.png', args[5])
                 result = SimpleNamespace(returncode=0, stdout='{"status":"SUCCESS","response":"ok","conversation_id":"test"}')
-                with patch.object(ag, '_run', return_value=result) as run:
+                with patch.object(ag, 'AcpTurn', side_effect=OSError), patch.object(ag, '_run', return_value=result) as run:
                     ag._work(*args)
                 self.assertIn('01-shot.png', run.call_args.args[0][-1])
 
@@ -81,7 +187,7 @@ class AntigravityTests(unittest.TestCase):
                 self.assertEqual(h.result[0], 409)
                 args = worker.call_args.kwargs["args"]
                 result = SimpleNamespace(returncode=0, stdout='{"status":"SUCCESS","response":"done","conversation_id":"native-id"}')
-                with patch.object(ag, "_run", return_value=result) as run:
+                with patch.object(ag, "AcpTurn", side_effect=OSError), patch.object(ag, "_run", return_value=result) as run:
                     ag._work(*args)
                 self.assertNotIn("--dangerously-skip-permissions", run.call_args.args[0])
                 ag.handle(h, "GET", "history/" + sid)
@@ -89,7 +195,7 @@ class AntigravityTests(unittest.TestCase):
                 h.data["permission"] = "full"
                 ag.handle(h, "POST", "send")
                 args = worker.call_args.kwargs["args"]
-                with patch.object(ag, "_run", return_value=result) as run:
+                with patch.object(ag, "AcpTurn", side_effect=OSError), patch.object(ag, "_run", return_value=result) as run:
                     ag._work(*args)
                 self.assertIn("native-id", run.call_args.args[0])
                 self.assertIn("--dangerously-skip-permissions", run.call_args.args[0])

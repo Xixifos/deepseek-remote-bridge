@@ -18,7 +18,7 @@
   <link rel="stylesheet" href="provider-menu.css?v=1">
   <link rel="stylesheet" href="voice.css?v=1">
   <link rel="stylesheet" href="thread-browser-controls.css?v=1">
-  <link rel="stylesheet" href="antigravity.css?v=attachments">
+  <link rel="stylesheet" href="antigravity.css?v=foldable-progress">
 </head><body><main class="shell">
   <template data-frame-slot="brand">
 <div class="brand-switch"><button id="provider-toggle" class="logo" type="button"><img src="antigravity-logo.svg" alt="" width="40" height="40"></button></div>
@@ -56,7 +56,16 @@
           <label class="control-group">执行模式<select class="control-chip" id="mode"><option value="default">默认</option><option value="plan">规划</option><option value="accept-edits">允许编辑</option></select></label>
         </div>
 
-    <form id="composer" class="composer"><div id="file-list" class="ag-file-list" hidden></div><textarea rows="1" id="prompt" aria-label="消息"></textarea><div class="ag-composer-actions"><button type="button" id="attach" disabled aria-label="上传附件" title="上传文件或粘贴截图">＋ 附件</button><input type="file" id="files" multiple hidden><button id="send" disabled>发送</button></div></form>
+    <form id="composer" class="composer">
+      <div id="file-list" class="ag-file-list" hidden></div>
+      <button type="button" id="attach" class="file-button" disabled aria-label="上传附件" title="上传文件或粘贴截图">＋</button>
+      <input type="file" id="files" multiple hidden>
+      <textarea rows="1" id="prompt" aria-label="消息"></textarea>
+      <div class="ag-composer-actions">
+        <button id="send" type="submit" disabled>发送</button>
+        <button id="stop" type="button" hidden>停止</button>
+      </div>
+    </form>
 </template>
   </main>
 <dialog class="new-thread-dialog" id="new-dialog"><form id="new-form"><header><strong>新建会话</strong><button type="button" id="close-new" aria-label="关闭">×</button></header>
@@ -71,6 +80,6 @@
   <script src="voice-ui.js?v=ag-voice"></script>
   <script src="thread-browser-controls.js?v=ag-library" data-provider="antigravity"></script>
   <script src="composer-files.js?v=1"></script>
-  <script src="antigravity.js?v=history-pagination"></script>
+  <script src="antigravity.js?v=foldable-progress"></script>
   <script src="bridge-switcher.js?v=ag-shell-1" data-provider="antigravity"></script>
 </body></html>
