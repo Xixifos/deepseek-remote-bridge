@@ -33,6 +33,38 @@ class Handler:
 
 
 class AntigravityTests(unittest.TestCase):
+    def test_usage_reuses_success_and_failure_for_five_seconds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, reloaded = Handler(Path(tmp)), Handler(Path(tmp))
+            responses = [
+                SimpleNamespace(returncode=0, stdout="first\n"),
+                SimpleNamespace(returncode=1, stdout=""),
+                SimpleNamespace(returncode=0, stdout="new"),
+            ]
+            with patch.object(ag, "_usage_cache", None), patch.object(
+                ag, "_run", side_effect=responses
+            ) as run, patch.object(ag.time, "monotonic") as clock:
+                clock.return_value = 100
+                ag.handle(first, "GET", "usage")
+                self.assertEqual(first.result, {"report": "first"})
+                clock.return_value = 104.9
+                ag.handle(reloaded, "GET", "usage")
+                self.assertEqual(reloaded.result, first.result)
+                self.assertEqual(run.call_count, 1)
+
+                clock.return_value = 105
+                ag.handle(first, "GET", "usage")
+                self.assertEqual(first.result[0], 400)
+                clock.return_value = 109
+                ag.handle(reloaded, "GET", "usage")
+                self.assertEqual(reloaded.result, first.result)
+                self.assertEqual(run.call_count, 2)
+
+                clock.return_value = 110
+                ag.handle(reloaded, "GET", "usage")
+                self.assertEqual(reloaded.result, {"report": "new"})
+                self.assertEqual(run.call_count, 3)
+
     def test_steer_is_bound_to_the_active_turn_and_retries_only_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             h = Handler(Path(tmp))

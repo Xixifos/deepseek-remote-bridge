@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import threading
+import time
 from urllib.parse import unquote, urlsplit
 import uuid
 
@@ -30,6 +31,9 @@ _workers = {}
 _running_acp = {}
 _models_lock = threading.Lock()
 _models_cache = []
+_USAGE_COOLDOWN_SECONDS = 5
+_usage_lock = threading.Lock()
+_usage_cache = None
 
 
 def _attachment_prompt(cfg, data, prompt):
@@ -259,6 +263,24 @@ def _working_directory(cfg, row, data):
     return cwd
 
 
+def _usage_report():
+    global _usage_cache
+    with _usage_lock:
+        if _usage_cache is None or time.monotonic() >= _usage_cache[0]:
+            try:
+                result = _run(["-p", "/usage"], Path.home(), 40)
+                if result.returncode:
+                    raise ValueError("额度暂不可用，请确认本机 CLI 已登录")
+                report, error = result.stdout.strip(), None
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                report, error = None, str(exc)
+            _usage_cache = (time.monotonic() + _USAGE_COOLDOWN_SECONDS, report, error)
+        _, report, error = _usage_cache
+    if error is not None:
+        raise ValueError(error)
+    return report
+
+
 def handle(handler, method, action, query=None):
     cfg = handler.config
     try:
@@ -266,10 +288,7 @@ def handle(handler, method, action, query=None):
             _cli()
             return handler._serve_static("antigravity-logo.svg")
         if method == "GET" and action == "usage":
-            result = _run(["-p", "/usage"], Path.home(), 40)
-            if result.returncode:
-                raise ValueError("额度暂不可用，请确认本机 CLI 已登录")
-            return handler._json({"report": result.stdout.strip()})
+            return handler._json({"report": _usage_report()})
         if method == "GET" and action == "models":
             with _models_lock:
                 try:

@@ -332,9 +332,9 @@ el('stop').onclick=async()=>{
   finally{stopPending=false;refresh().catch(report);}
 };
 el('prompt').onkeydown=e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&!el('send').disabled){e.preventDefault();el('composer').requestSubmit();}};
-let loadingQuota=false, quotaUpdated=0;
+let loadingQuota=false, quotaLoaded=false;
 async function loadQuota(){
-  if(loadingQuota||Date.now()-quotaUpdated<15000)return;
+  if(loadingQuota)return;
   loadingQuota=true;
   const pane=el('limits');pane.textContent='正在读取各项额度…';
   try{
@@ -366,10 +366,10 @@ async function loadQuota(){
       preview.replaceChildren(...meters);
       el('quota').setAttribute('aria-label','查看 '+meters.length+' 项额度');
     }else{el('quota-preview').textContent='▥';el('quota').setAttribute('aria-label','查看额度明细');}
-    quotaUpdated=Date.now();
+    quotaLoaded=true;
     if(!lines.length)pane.textContent='当前账号未返回额度数据';
   }
-  catch(e){pane.textContent=e.message;if(!quotaUpdated)el('quota-preview').textContent='暂不可用';}
+  catch(e){pane.textContent=e.message;if(!quotaLoaded)el('quota-preview').textContent='暂不可用';}
   finally{loadingQuota=false;}
 }
 window.bindBridgeAccountPanel(el('quota'),el('quota-details'),loadQuota);
@@ -384,7 +384,6 @@ async function start(){
     await refresh();
   }
   window.voiceUI.boot(refreshVoice).then(refreshVoice).catch(report);
-  setInterval(()=>{if(!document.hidden)loadQuota();},60000);
 }
 start().catch(report);setInterval(()=>{if(!document.hidden)refresh().catch(report);},4000);
 function loadModels(){
